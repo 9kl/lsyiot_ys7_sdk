@@ -1,5 +1,6 @@
-﻿import requests
-from typing import Optional
+﻿import time
+import requests
+from typing import Optional, Callable, TypeVar, Any
 from enum import IntEnum
 from .exceptions import (
     Ys7SdkAccessTokenError,
@@ -60,11 +61,68 @@ class MirrorCommand(IntEnum):
 class LsyiotYs7API:
     BASE_URL = "https://open.ys7.com/api/lapp"
 
+    # Token 提前刷新时间（秒），在过期前 5 分钟刷新
+    TOKEN_REFRESH_MARGIN = 300
+
     def __init__(self, app_key: str, app_secret: str):
         self.app_key = app_key
         self.app_secret = app_secret
         self.access_token = None
         self.expire_time = None
+
+    def _ensure_access_token(self) -> str:
+        """
+        确保 access_token 有效，如果无效或即将过期则自动刷新
+
+        Returns:
+            str: 有效的 access_token
+
+        Raises:
+            Ys7SdkAccessTokenError: 获取token失败时抛出异常
+        """
+        current_time = int(time.time() * 1000)  # 毫秒时间戳
+
+        # 检查 token 是否存在且未过期（提前 5 分钟刷新）
+        if (
+            self.access_token
+            and self.expire_time
+            and current_time < self.expire_time - self.TOKEN_REFRESH_MARGIN * 1000
+        ):
+            return self.access_token
+
+        # token 不存在或即将过期，重新获取
+        self.get_access_token()
+        return self.access_token
+
+    def _request_with_token_retry(
+        self,
+        request_func: Callable[[], dict],
+        token_param_updater: Callable[[str], None],
+    ) -> dict:
+        """
+        带 token 自动刷新重试的请求包装器
+
+        如果请求返回 10002 错误码（token过期），自动刷新 token 并重试一次
+
+        Args:
+            request_func: 执行请求的函数，返回响应的 JSON dict
+            token_param_updater: 更新请求中 token 参数的函数
+
+        Returns:
+            dict: API 响应结果
+        """
+        result = request_func()
+
+        # 检查是否是 token 过期错误 (10002)
+        if result.get("code") == "10002":
+            # 刷新 token
+            self.get_access_token()
+            # 更新请求参数中的 token
+            token_param_updater(self.access_token)
+            # 重试请求
+            result = request_func()
+
+        return result
 
     def get_access_token(self) -> AccessToken:
         """
@@ -162,10 +220,8 @@ class LsyiotYs7API:
         if speed not in [0, 1, 2]:
             raise ValueError(f"speed参数无效: {speed}，有效值为0、1、2")
 
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkPTZControlError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/ptz/start"
 
@@ -178,15 +234,23 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") != "200":
                 error_code = result.get("code", "未知")
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkPTZControlError(f"云台控制失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkPTZControlError:
+            raise
         except Exception as e:
             raise Ys7SdkPTZControlError(f"网络请求失败: {str(e)}")
 
@@ -235,10 +299,8 @@ class LsyiotYs7API:
         if direction is not None and direction not in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16]:
             raise ValueError(f"direction参数无效: {direction}，有效值为0-11和16")
 
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkPTZControlError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/ptz/stop"
 
@@ -253,15 +315,23 @@ class LsyiotYs7API:
             data["direction"] = direction
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") != "200":
                 error_code = result.get("code", "未知")
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkPTZControlError(f"停止云台控制失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkPTZControlError:
+            raise
         except Exception as e:
             raise Ys7SdkPTZControlError(f"网络请求失败: {str(e)}")
 
@@ -293,10 +363,8 @@ class LsyiotYs7API:
             >>> result = api.preset_add("502608888", 1)
             >>> print(f"预置点序号: {result.index}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkPTZControlError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/preset/add"
 
@@ -307,9 +375,15 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return PresetIndex.from_dict(result.get("data", {}))
@@ -318,6 +392,8 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkPTZControlError(f"添加预置点失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkPTZControlError:
+            raise
         except Exception as e:
             raise Ys7SdkPTZControlError(f"网络请求失败: {str(e)}")
 
@@ -348,10 +424,8 @@ class LsyiotYs7API:
             >>> # 调用预置点3
             >>> api.preset_move("502608888", 1, index=3)
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkPTZControlError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/preset/move"
 
@@ -363,15 +437,23 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") != "200":
                 error_code = result.get("code", "未知")
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkPTZControlError(f"调用预置点失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkPTZControlError:
+            raise
         except Exception as e:
             raise Ys7SdkPTZControlError(f"网络请求失败: {str(e)}")
 
@@ -402,10 +484,8 @@ class LsyiotYs7API:
             >>> # 清除预置点3
             >>> api.preset_clear("502608888", 1, index=3)
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkPTZControlError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/preset/clear"
 
@@ -417,15 +497,23 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") != "200":
                 error_code = result.get("code", "未知")
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkPTZControlError(f"清除预置点失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkPTZControlError:
+            raise
         except Exception as e:
             raise Ys7SdkPTZControlError(f"网络请求失败: {str(e)}")
 
@@ -464,10 +552,8 @@ class LsyiotYs7API:
         if command not in [0, 1, 2]:
             raise ValueError(f"command参数无效: {command}，有效值为0（上下）、1（左右）、2（中心）")
 
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkPTZControlError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/ptz/mirror"
 
@@ -479,15 +565,23 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") != "200":
                 error_code = result.get("code", "未知")
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkPTZControlError(f"镜像翻转失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkPTZControlError:
+            raise
         except Exception as e:
             raise Ys7SdkPTZControlError(f"网络请求失败: {str(e)}")
 
@@ -530,10 +624,8 @@ class LsyiotYs7API:
             >>> result = api.capture("502608888", 1)
             >>> print(f"图片地址: {result.pic_url}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkDeviceCaptureError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/capture"
 
@@ -548,9 +640,15 @@ class LsyiotYs7API:
             data["quality"] = quality
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return CaptureResult.from_dict(result.get("data", {}))
@@ -559,6 +657,8 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkDeviceCaptureError(f"设备抓拍失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkDeviceCaptureError:
+            raise
         except Exception as e:
             raise Ys7SdkDeviceCaptureError(f"网络请求失败: {str(e)}")
 
@@ -594,10 +694,8 @@ class LsyiotYs7API:
             >>> if result.ptz_preset == '1':
             ...     print("设备支持预置点")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkAccessTokenError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/capacity"
 
@@ -607,9 +705,15 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return DeviceCapacity.from_dict(result.get("data", {}))
@@ -618,6 +722,8 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkDeviceError(f"获取设备能力集失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkDeviceError:
+            raise
         except Exception as e:
             raise Ys7SdkDeviceError(f"网络请求失败: {str(e)}")
 
@@ -686,10 +792,8 @@ class LsyiotYs7API:
             >>> result = api.get_live_address("C78957921", channel_no=1, protocol=2)
             >>> print(f"播放地址: {result.url}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkAccessTokenError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/v2/live/address/get"
 
@@ -725,9 +829,15 @@ class LsyiotYs7API:
             data["gbchannel"] = gbchannel
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return LiveAddress.from_dict(result.get("data", {}))
@@ -736,6 +846,8 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkLiveStreamError(f"获取播放地址失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkLiveStreamError:
+            raise
         except Exception as e:
             raise Ys7SdkLiveStreamError(f"网络请求失败: {str(e)}")
 
@@ -789,10 +901,8 @@ class LsyiotYs7API:
             >>> result = api.get_stream_address(stream_id=787305182210818048, protocol=1)
             >>> print(f"播放地址: {result.address}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkAccessTokenError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = "https://open.ys7.com/api/service/media/streammanage/stream/address"
 
@@ -818,9 +928,16 @@ class LsyiotYs7API:
             params["expireTime"] = expire_time
 
         try:
-            response = requests.get(url, headers=headers, params=params)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.get(url, headers=headers, params=params)
+                response.raise_for_status()
+                return response.json()
+
+            def update_token(new_token):
+                headers["accessToken"] = new_token
+
+            result = self._request_with_token_retry(do_request, update_token)
 
             meta = result.get("meta", {})
             if meta.get("code") == 200:
@@ -830,6 +947,8 @@ class LsyiotYs7API:
                 error_msg = meta.get("message", get_err_msg(error_code))
                 raise Ys7SdkLiveStreamError(f"获取直播流播放地址失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkLiveStreamError:
+            raise
         except Exception as e:
             raise Ys7SdkLiveStreamError(f"网络请求失败: {str(e)}")
 
@@ -860,10 +979,8 @@ class LsyiotYs7API:
             >>> print(f"设备名称: {result.device_name}")
             >>> print(f"在线状态: {'在线' if result.status == 1 else '离线'}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkAccessTokenError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/info"
 
@@ -873,9 +990,15 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return DeviceInfo.from_dict(result.get("data", {}))
@@ -884,6 +1007,8 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkDeviceError(f"获取设备信息失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkDeviceError:
+            raise
         except Exception as e:
             raise Ys7SdkDeviceError(f"网络请求失败: {str(e)}")
 
@@ -916,10 +1041,8 @@ class LsyiotYs7API:
             >>> print(f"局域网IP: {result.local_ip}")
             >>> print(f"外网IP: {result.nat_ip}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkAccessTokenError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/connection/info"
 
@@ -929,9 +1052,15 @@ class LsyiotYs7API:
         }
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return DeviceConnectionInfo.from_dict(result.get("data", {}))
@@ -940,6 +1069,8 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkDeviceError(f"获取设备连接信息失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkDeviceError:
+            raise
         except Exception as e:
             raise Ys7SdkDeviceError(f"网络请求失败: {str(e)}")
 
@@ -972,10 +1103,8 @@ class LsyiotYs7API:
             >>> print(f"云存储状态: {result.cloud_status}")
             >>> print(f"硬盘数量: {result.disk_num}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkAccessTokenError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/status/get"
 
@@ -989,9 +1118,15 @@ class LsyiotYs7API:
             data["channel"] = channel
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return DeviceStatus.from_dict(result.get("data", {}))
@@ -1000,6 +1135,8 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkDeviceError(f"获取设备状态信息失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkDeviceError:
+            raise
         except Exception as e:
             raise Ys7SdkDeviceError(f"网络请求失败: {str(e)}")
 
@@ -1036,10 +1173,8 @@ class LsyiotYs7API:
             >>> for device in result.devices:
             ...     print(f"设备: {device.device_name}, 状态: {'在线' if device.status == 1 else '离线'}")
         """
-        # 获取accessToken
-        token = access_token or self.access_token
-        if not token:
-            raise Ys7SdkAccessTokenError("accessToken不能为空，请先调用get_access_token()获取")
+        # 获取accessToken（自动刷新即将过期的token）
+        token = access_token or self._ensure_access_token()
 
         url = f"{self.BASE_URL}/device/list"
 
@@ -1054,9 +1189,15 @@ class LsyiotYs7API:
             data["pageSize"] = page_size
 
         try:
-            response = requests.post(url, data=data)
-            response.raise_for_status()
-            result = response.json()
+
+            def do_request():
+                response = requests.post(url, data=data)
+                response.raise_for_status()
+                return response.json()
+
+            result = self._request_with_token_retry(
+                do_request, lambda new_token: data.update({"accessToken": new_token})
+            )
 
             if result.get("code") == "200":
                 return DeviceListResult.from_dict(result)
@@ -1065,5 +1206,7 @@ class LsyiotYs7API:
                 error_msg = get_err_msg(error_code)
                 raise Ys7SdkDeviceError(f"获取设备列表失败: [{error_code}] {error_msg}")
 
+        except Ys7SdkDeviceError:
+            raise
         except Exception as e:
             raise Ys7SdkDeviceError(f"网络请求失败: {str(e)}")
